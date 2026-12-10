@@ -77,6 +77,8 @@ interface V4Account {
 	accessToken?: string;
 	accessTokenExpiresAt?: number;
 	username?: string;
+	// 最近一次刷新 access_token 失败的时间戳；短期内跳过该账号，避免每次请求都在死账号上浪费调用
+	refreshFailedAt?: number;
 }
 
 const V4_CLIENT_HEADERS: Record<string, string> = {
@@ -135,6 +137,7 @@ function loadTokensFile(): void {
 								accessToken: item.accessToken,
 								accessTokenExpiresAt: item.accessTokenExpiresAt || 0,
 								username: item.username,
+								refreshFailedAt: item.refreshFailedAt || 0,
 							});
 						}
 					}
@@ -776,6 +779,22 @@ function nextV4Account(): V4Account {
 		);
 	}
 
+	// 跳过最近刷新失败的账号（refresh_token 已失效/被锁的死账号），否则每次请求都要先撞一遍死账号；
+	// 10 分钟后自动重试，避免账号被临时锁定后永远用不上。所有账号都失败时退回普通轮询。
+	const skipWindowMs = 10 * 60 * 1000;
+	const now = Date.now();
+	for (let i = 0; i < V4_ACCOUNTS.length; i++) {
+		const index = Math.abs(appState.tokenIndex + i) % V4_ACCOUNTS.length;
+		const account = V4_ACCOUNTS[index];
+		const recentlyFailed =
+			account.refreshFailedAt && now - account.refreshFailedAt < skipWindowMs;
+		if (!recentlyFailed) {
+			appState.tokenIndex = (index + 1) % V4_ACCOUNTS.length;
+			saveState();
+			return account;
+		}
+	}
+
 	const index = Math.abs(appState.tokenIndex) % V4_ACCOUNTS.length;
 	const account = V4_ACCOUNTS[index];
 	appState.tokenIndex = (index + 1) % V4_ACCOUNTS.length;
@@ -794,8 +813,11 @@ async function getV4AccessTokenForAccount(account: V4Account): Promise<string> {
 		return await refreshAccountToken(account);
 	} catch (error: any) {
 		console.error(`账号 ${account.id} 刷新 Token 失败:`, error.message);
-		// 如果当前账号已失效但仍有 accessToken，尝试降级使用原有 accessToken
-		if (account.accessToken) return account.accessToken;
+		// 不要降级使用已过期的旧 accessToken：那必然被上游以 401 拒绝，
+		// 只会把刷新失败伪装成“无效的令牌或账户已锁定”。改为抛出错误，由上层换下一个账号重试，
+		// 并记录失败时间，短期内跳过这个账号（见 nextV4Account）。
+		account.refreshFailedAt = Date.now();
+		saveTokensFile();
 		throw error;
 	}
 }
@@ -812,6 +834,134 @@ function isAccountRetryable(error: unknown): boolean {
 		return error.code !== 400 && error.code !== 404;
 	}
 	return true;
+}
+
+// 上游返回 401/403 或明确提示令牌无效/账户锁定时，基本可以断定是“当前账号”的问题，换一个账号重试即可
+function isAuthError(error: unknown): boolean {
+	if (error instanceof UpstreamError && (error.code === 401 || error.code === 403)) {
+		return true;
+	}
+	const message = String((error as Error)?.message || '');
+	return /无效的令牌|账户已锁定|令牌.*(?:过期|失效)|unauthorized|invalid[^a-z]*token/i.test(message);
+}
+
+// 上游刚拒绝了该账号的 accessToken，立即让缓存过期，下次轮到它时强制重新刷新，而不是继续用被拒的旧令牌
+function invalidateAccountAccessToken(account: V4Account): void {
+	if (account.accessTokenExpiresAt) {
+		account.accessTokenExpiresAt = 0;
+		saveTokensFile();
+	}
+}
+
+// 获取分享文件列表专用：逐个账号轮换重试，直到某个账号成功为止。
+// 之前 /download_info 只取一个账号调一次 list，轮到 refresh 已失效（或被上游锁定）的账号时必然失败并报
+// “无效的令牌或账户已锁定”；而列表接口的内容与用哪个账号无关，换个正常账号通常立刻就能成功。
+async function resolveV4FileList(
+	xtlink: string,
+	customToken?: string
+): Promise<DownloadInfo[]> {
+	if (customToken) {
+		return v4Api.list(xtlink, customToken);
+	}
+
+	if (V4_ACCOUNTS.length === 0) {
+		throw new Error(
+			'未配置可用账号。你可以访问服务主页上的「/qr」页面，使用城通网盘手机 App 扫码登录（无需会员）；或者在环境变量中配置 REFRESH_TOKENS。'
+		);
+	}
+
+	let lastError: unknown;
+
+	for (let attempt = 0; attempt < V4_ACCOUNTS.length; attempt++) {
+		const account = nextV4Account();
+		try {
+			const token = await getV4AccessTokenForAccount(account);
+			return await v4Api.list(xtlink, token);
+		} catch (error: any) {
+			lastError = error;
+			console.warn(
+				`[list] 账号 ${account.id} 获取文件列表失败 (${attempt + 1}/${V4_ACCOUNTS.length}): ${error.message}`
+			);
+			if (isAuthError(error)) {
+				invalidateAccountAccessToken(account);
+			}
+			// 链接本身有问题（400/404/链接过期等上游业务错误）时换账号也没用，直接把错误抛给用户；
+			// 其余情况（刷新失败、401/403 令牌问题、网络/限流）都换下一个账号继续试。
+			const retryable =
+				isAuthError(error) ||
+				error instanceof UpstreamNetworkError ||
+				!(error instanceof UpstreamError);
+			if (attempt >= V4_ACCOUNTS.length - 1 || !retryable) {
+				throw error;
+			}
+			await sleep(150 * (attempt + 1));
+		}
+	}
+
+	throw lastError;
+}
+
+// 逐个账号真实检测令牌健康状态：
+// - 'ok'：access_token 未过期且上游认可，或 access_token 过期但 refresh_token 成功换发了新令牌（已自愈）；
+// - 'refresh_failed'：refresh_token 已失效/被上游作废（真死，只能重新扫码登录补新账号）；
+// - 'access_expired'：access_token 已过期且没有任何 refresh_token 可刷新；
+// - 'no_token'：账号记录里两个 token 都没有。
+// 只看本地缓存的 accessTokenExpiresAt 只能判断“缓存是否过期”，无法区分“能刷新救活”和“refresh 已死”。
+async function checkV4AccountHealth(account: V4Account, index: number) {
+	const now = Date.now();
+	const base = {
+		index,
+		id: account.id,
+		username: account.username,
+		hasRefreshToken: Boolean(account.refreshToken),
+		hasAccessToken: Boolean(account.accessToken),
+		accessExpiresInSeconds: account.accessTokenExpiresAt
+			? Math.max(0, Math.round((account.accessTokenExpiresAt - now) / 1000))
+			: 0,
+		refreshFailedAt: account.refreshFailedAt || 0,
+	};
+
+	if (!account.refreshToken && !account.accessToken) {
+		return { ...base, status: 'no_token' as const, error: '无 refresh_token 和 access_token' };
+	}
+
+	// 缓存未过期时先向上游核验 access_token 本身是否仍被接受（被提前作废/锁定的情况本地缓存看不出来）
+	if (
+		account.accessToken &&
+		account.accessTokenExpiresAt &&
+		account.accessTokenExpiresAt > now + 60000 &&
+		(await v4Api.verifyAccessToken(account.accessToken))
+	) {
+		return { ...base, status: 'ok' as const };
+	}
+
+	// access_token 已过期或已被上游拒绝：真实刷新一次，能刷出新令牌即自愈，刷不出即真死
+	if (account.refreshToken) {
+		try {
+			await refreshAccountToken(account);
+			account.refreshFailedAt = 0;
+			saveTokensFile();
+			return {
+				...base,
+				status: 'ok' as const,
+				refreshed: true,
+				accessExpiresInSeconds: account.accessTokenExpiresAt
+					? Math.max(0, Math.round((account.accessTokenExpiresAt - Date.now()) / 1000))
+					: 0,
+				refreshFailedAt: 0,
+			};
+		} catch (error: any) {
+			account.refreshFailedAt = Date.now();
+			saveTokensFile();
+			return { ...base, status: 'refresh_failed' as const, error: error.message };
+		}
+	}
+
+	return {
+		...base,
+		status: 'access_expired' as const,
+		error: 'access_token 已过期且无 refresh_token 可刷新',
+	};
 }
 
 async function resolveV4DownloadUrl(
@@ -848,6 +998,9 @@ async function resolveV4DownloadUrl(
 			console.warn(
 				`[download] 账号 ${account.id} 解析直链失败 (${attempt + 1}/${attempts}): ${error.message}`
 			);
+			if (isAuthError(error)) {
+				invalidateAccountAccessToken(account);
+			}
 			if (attempt >= attempts - 1 || !isAccountRetryable(error)) {
 				throw error;
 			}
@@ -1467,6 +1620,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 						username: a.username,
 						hasRefreshToken: Boolean(a.refreshToken),
 						hasAccessToken: Boolean(a.accessToken),
+						refreshFailedAt: a.refreshFailedAt || 0,
 						expiresInSeconds: a.accessTokenExpiresAt
 							? Math.max(0, Math.round((a.accessTokenExpiresAt - Date.now()) / 1000))
 							: 0,
@@ -1641,6 +1795,36 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 			return;
 		}
 
+		// 账号令牌健康检查（位于密码校验之后）：逐个账号向上游真实验证，返回哪些 token 已过期/已失效。
+		// 用法：GET /auth/health?password=xxx
+		// 返回 expired[] 即所有非 ok 的账号（含真实错误信息），不返回任何 token 明文。
+		if (pathname === '/auth/health') {
+			const results = [];
+			for (let i = 0; i < V4_ACCOUNTS.length; i++) {
+				results.push(await checkV4AccountHealth(V4_ACCOUNTS[i], i));
+			}
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(
+				JSON.stringify({
+					code: 200,
+					mode: API_MODE,
+					total: results.length,
+					healthy: results.filter((r) => r.status === 'ok').length,
+					expired: results
+						.filter((r) => r.status !== 'ok')
+						.map((r) => ({
+							index: r.index,
+							id: r.id,
+							username: r.username,
+							status: r.status,
+							error: (r as any).error || null,
+						})),
+					accounts: results,
+				})
+			);
+			return;
+		}
+
 		// 处理下载与信息查询
 		if (pathname === '/download') {
 			let xtlink = params.get('xtlink');
@@ -1720,8 +1904,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 				if (file_id.length > 0) {
 					filesToDownload = file_id.map((key) => ({ key }));
 				} else {
-					const token = customToken || (await getV4AccessToken());
-					filesToDownload = await v4Api.list(xtlink, token);
+					// v4 模式：带账号轮换地获取文件列表，单个账号失效时自动换下一个账号重试（见 resolveV4FileList）
+					filesToDownload = await resolveV4FileList(xtlink, customToken);
 				}
 
 				const results = await Promise.all(
