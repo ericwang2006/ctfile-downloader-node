@@ -953,7 +953,13 @@ async function checkV4AccountHealth(account: V4Account, index: number) {
 		} catch (error: any) {
 			account.refreshFailedAt = Date.now();
 			saveTokensFile();
-			return { ...base, status: 'refresh_failed' as const, error: error.message };
+			return {
+				...base,
+				status: 'refresh_failed' as const,
+				error: error.message,
+				// 网络错误/上游限流只是暂时刷不出来，不能判定账号真死（清理过期账号时会保留这类账号）
+				retryable: error instanceof UpstreamNetworkError,
+			};
 		}
 	}
 
@@ -1284,6 +1290,16 @@ function renderQrLoginPage(): string {
 
     <div class="stats" id="accountsStats">加载账号状态中...</div>
     <div class="account-list" id="accountList"></div>
+
+    <div class="divider">账号 Token 健康检查 / 清理</div>
+    <input id="healthPassword" type="password" placeholder="面板访问密码（检查/清除过期 Token 需要，留空则不带密码）" style="width:100%;box-sizing:border-box;border:1px solid #d1d5db;border-radius:8px;padding:8px 10px;font-size:13px;">
+    <div style="display:flex;gap:8px;justify-content:center;margin-top:10px;">
+      <button class="btn" id="healthBtn" onclick="checkHealth()">检查 Token 状态</button>
+      <button class="btn" id="cleanupBtn" onclick="cleanupExpired()" disabled style="background:#dc2626;">清除过期 Token</button>
+    </div>
+    <div class="status" id="healthStatus"></div>
+    <div class="account-list" id="healthList"></div>
+    <div class="hint">「检查」会逐个账号向上游验证 Token（仅 access_token 过期的会自动刷新续期）。检查完成后若发现过期账号，可一键清除：只删除 refresh_token 已失效等确定无法恢复的账号，网络临时异常的会自动保留；清除前会二次确认。</div>
   </div>
 
   <script>
@@ -1360,6 +1376,113 @@ function renderQrLoginPage(): string {
       }
     }
 
+    let lastExpired = [];
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
+
+    function healthPassword() {
+      var el = document.getElementById('healthPassword');
+      var v = el ? el.value.trim() : '';
+      try { if (v) sessionStorage.setItem('ctfile_panel_password', v); } catch (e) {}
+      return v;
+    }
+
+    async function checkHealth() {
+      var statusEl = document.getElementById('healthStatus');
+      var listEl = document.getElementById('healthList');
+      var btn = document.getElementById('healthBtn');
+      var cleanupBtn = document.getElementById('cleanupBtn');
+      var pw = healthPassword();
+      lastExpired = [];
+      cleanupBtn.disabled = true;
+      btn.disabled = true;
+      statusEl.className = 'status';
+      statusEl.textContent = '正在检查，请稍候（逐个账号向上游验证，账号多时需要几十秒）...';
+      listEl.innerHTML = '';
+      try {
+        var res = await fetch('/auth/health' + (pw ? '?password=' + encodeURIComponent(pw) : ''));
+        var data = await res.json().catch(function () { return {}; });
+        if (res.status === 403) {
+          statusEl.className = 'status expired';
+          statusEl.textContent = '密码不正确，请填写正确的面板访问密码后重试。';
+          return;
+        }
+        if (data.code !== 200) {
+          statusEl.className = 'status expired';
+          statusEl.textContent = '检查失败: ' + (data.error || ('HTTP ' + res.status));
+          return;
+        }
+        var accounts = data.accounts || [];
+        lastExpired = data.expired || [];
+        statusEl.className = lastExpired.length ? 'status expired' : 'status success';
+        statusEl.textContent = '检查完成：共 ' + data.total + ' 个账号，可用 ' + data.healthy + ' 个，过期/失效 ' + lastExpired.length + ' 个。';
+        if (!accounts.length) {
+          listEl.innerHTML = '<div class="account-item"><span>暂无账号，请先扫码登录</span></div>';
+        } else {
+          listEl.innerHTML = accounts.map(function (a) {
+            var ok = a.status === 'ok';
+            var label;
+            if (ok) label = a.refreshed ? '可用（已自动刷新）' : '可用';
+            else if (a.status === 'refresh_failed') label = '已过期';
+            else if (a.status === 'access_expired') label = '已过期（无 refresh_token）';
+            else label = '无 Token';
+            var name = a.username ? escapeHtml(a.username) : ('账号 #' + a.index);
+            var sub = ok ? '' : '<div class="meta">' + escapeHtml(a.error || '') + '</div>';
+            return '<div class="account-item"><span>' + name + ' <span class="meta">#' + a.index + '</span>' + sub + '</span>' +
+              '<span style="color:' + (ok ? '#059669' : '#dc2626') + ';font-size:12px;font-weight:600;">' + label + '</span></div>';
+          }).join('');
+        }
+        cleanupBtn.disabled = lastExpired.length === 0;
+      } catch (e) {
+        statusEl.className = 'status expired';
+        statusEl.textContent = '网络错误: ' + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function cleanupExpired() {
+      if (!lastExpired.length) return;
+      var names = lastExpired.map(function (a) { return a.username || ('#' + a.index); }).join('、');
+      if (!confirm('确定清除以下 ' + lastExpired.length + ' 个过期/失效账号吗？\n' + names + '\n\n这些账号的 refresh_token 已失效、无法自动恢复，之后需要重新扫码登录。')) return;
+      var statusEl = document.getElementById('healthStatus');
+      var cleanupBtn = document.getElementById('cleanupBtn');
+      var pw = healthPassword();
+      cleanupBtn.disabled = true;
+      statusEl.className = 'status';
+      statusEl.textContent = '正在清除过期 Token（会重新逐个检查确认）...';
+      try {
+        var res = await fetch('/auth/cleanup-expired' + (pw ? '?password=' + encodeURIComponent(pw) : ''), { method: 'POST' });
+        var data = await res.json().catch(function () { return {}; });
+        if (res.status === 403) {
+          statusEl.className = 'status expired';
+          statusEl.textContent = '密码不正确，请填写正确的面板访问密码后重试。';
+          return;
+        }
+        if (data.code !== 200) {
+          statusEl.className = 'status expired';
+          statusEl.textContent = '清除失败: ' + (data.error || ('HTTP ' + res.status));
+          return;
+        }
+        var msg = '已清除 ' + data.removedCount + ' 个过期账号，剩余 ' + data.remaining + ' 个账号。';
+        if (data.skippedCount) msg += '另有 ' + data.skippedCount + ' 个因网络/上游临时异常未能确认，已保留，请稍后重新检查。';
+        statusEl.className = 'status success';
+        statusEl.textContent = msg;
+        lastExpired = [];
+        document.getElementById('healthList').innerHTML = '';
+        loadStats();
+      } catch (e) {
+        statusEl.className = 'status expired';
+        statusEl.textContent = '网络错误: ' + e.message;
+      } finally {
+        if (lastExpired.length) cleanupBtn.disabled = false;
+      }
+    }
+
     async function initQr() {
       if (pollTimer) clearInterval(pollTimer);
       const statusEl = document.getElementById('statusText');
@@ -1419,6 +1542,10 @@ function renderQrLoginPage(): string {
       } catch (e) {}
     }
 
+    try {
+      var savedPw = sessionStorage.getItem('ctfile_panel_password');
+      if (savedPw) document.getElementById('healthPassword').value = savedPw;
+    } catch (e) {}
     initQr();
     loadStats();
   </script>
@@ -1529,7 +1656,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 		return;
 	}
 
-	const POST_PATHS = new Set(['/auth/token', '/auth/accounts/delete']);
+	const POST_PATHS = new Set(['/auth/token', '/auth/accounts/delete', '/auth/cleanup-expired']);
 	const postAllowed = req.method === 'POST' && POST_PATHS.has(pathname);
 	if (req.method !== 'GET' && !postAllowed) {
 		res.writeHead(405);
@@ -1820,6 +1947,50 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 							error: (r as any).error || null,
 						})),
 					accounts: results,
+				})
+			);
+			return;
+		}
+
+		// 一键清除过期 token（位于密码校验之后）：重新逐个真实检查，只删除确定失效的账号。
+		// refresh 失败若是网络/上游限流等临时错误（retryable）则保留不误删；
+		// no_token / access_expired / 非临时性的 refresh_failed 才视为真死并清除。
+		if (pathname === '/auth/cleanup-expired' && req.method === 'POST') {
+			const keep = new Set<V4Account>();
+			const removed: Array<Record<string, unknown>> = [];
+			const skipped: Array<Record<string, unknown>> = [];
+			const checked = V4_ACCOUNTS.length;
+			for (let i = 0; i < V4_ACCOUNTS.length; i++) {
+				const account = V4_ACCOUNTS[i];
+				const r: any = await checkV4AccountHealth(account, i);
+				const entry = {
+					index: i,
+					id: r.id,
+					username: r.username,
+					status: r.status,
+					error: r.error || null,
+				};
+				if (r.status === 'ok') {
+					keep.add(account);
+				} else if (r.retryable) {
+					keep.add(account);
+					skipped.push(entry);
+				} else {
+					removed.push(entry);
+				}
+			}
+			V4_ACCOUNTS = V4_ACCOUNTS.filter((a) => keep.has(a));
+			saveTokensFile();
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(
+				JSON.stringify({
+					code: 200,
+					checked,
+					removedCount: removed.length,
+					removed,
+					skippedCount: skipped.length,
+					skipped,
+					remaining: V4_ACCOUNTS.length,
 				})
 			);
 			return;
