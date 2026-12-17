@@ -1448,7 +1448,7 @@ function renderQrLoginPage(): string {
     async function cleanupExpired() {
       if (!lastExpired.length) return;
       var names = lastExpired.map(function (a) { return a.username || ('#' + a.index); }).join('、');
-      if (!confirm('确定清除以下 ' + lastExpired.length + ' 个过期/失效账号吗？\n' + names + '\n\n这些账号的 refresh_token 已失效、无法自动恢复，之后需要重新扫码登录。')) return;
+      if (!confirm('确定清除以下 ' + lastExpired.length + ' 个过期/失效账号吗？\\n' + names + '\\n\\n这些账号的 refresh_token 已失效、无法自动恢复，之后需要重新扫码登录。')) return;
       var statusEl = document.getElementById('healthStatus');
       var cleanupBtn = document.getElementById('cleanupBtn');
       var pw = healthPassword();
