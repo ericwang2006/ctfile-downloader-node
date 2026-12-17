@@ -72,10 +72,10 @@ const TOKEN_AUTO_REFRESH = !/^(0|false|no)$/i.test(
 );
 const TOKEN_REFRESH_INTERVAL_MS =
 	Math.max(1, Number(process.env.TOKEN_REFRESH_INTERVAL_HOURS) || 24) * 60 * 60 * 1000;
-const TOKEN_REFRESH_INITIAL_DELAY_MS = Math.max(
-	0,
-	Number(process.env.TOKEN_REFRESH_INITIAL_DELAY_MS) || 60000
-);
+const TOKEN_REFRESH_INITIAL_DELAY_MS = (() => {
+	const v = Number(process.env.TOKEN_REFRESH_INITIAL_DELAY_MS);
+	return Number.isFinite(v) ? Math.max(0, v) : 60000;
+})();
 // access_token 在该窗口内到期就提前刷新；闲置账号的 access_token 必然早已过期，必然命中
 const TOKEN_REFRESH_EXPIRY_WINDOW_MS = 60 * 60 * 1000;
 // 账号之间顺序刷新的间隔，避免瞬间突发请求触发上游风控
@@ -908,12 +908,19 @@ function startTokenAutoRefresh(): void {
 	console.log(
 		`[auto-refresh] 已启用: 启动 ${TOKEN_REFRESH_INITIAL_DELAY_MS}ms 后先跑一轮，其后每 ${TOKEN_REFRESH_INTERVAL_MS / 3600000} 小时跑一轮`
 	);
+	const runSafely = (trigger: string) => {
+		// 定时回调里绝不能出现未处理的 Promise 拒绝，否则 Node 默认会终止进程；
+		// 单个账号的刷新失败已在轮次内处理，这里只兜底落盘失败等轮次级异常。
+		void refreshAccountTokensOnce(trigger).catch((err) => {
+			console.error(`[auto-refresh] 本轮(${trigger})执行异常，已忽略:`, err);
+		});
+	};
 	const initial = setTimeout(() => {
-		void refreshAccountTokensOnce('启动后首次');
+		runSafely('启动后首次');
 	}, TOKEN_REFRESH_INITIAL_DELAY_MS);
 	initial.unref?.();
 	const timer = setInterval(() => {
-		void refreshAccountTokensOnce('定时');
+		runSafely('定时');
 	}, TOKEN_REFRESH_INTERVAL_MS);
 	timer.unref?.();
 }
