@@ -62,6 +62,25 @@ const DOWNLOAD_URL_MAX_USES = Math.max(
 	Number(process.env.DOWNLOAD_URL_MAX_USES) || 4
 );
 
+// 定期刷新闲置账号的 token：access_token 只有约 15 分钟寿命、用时会自动刷新，不用管它；
+// 真正怕过期的是 refresh_token。若某账号长期轮不到（轮换饿死），其 refresh_token 可能在
+// 一直未被使用的情况下被上游判定失效。此前出现过 6 个连续账号正是在长期未轮到刷新后失效。
+// 因此服务启动后延迟不久跑一轮、之后每 24 小时把所有账号顺序刷一遍，保持 refresh_token 链条活性。
+// TOKEN_AUTO_REFRESH=0 可关闭；TOKEN_REFRESH_INTERVAL_HOURS 可调间隔（小时）。
+const TOKEN_AUTO_REFRESH = !/^(0|false|no)$/i.test(
+	(process.env.TOKEN_AUTO_REFRESH || '1').trim()
+);
+const TOKEN_REFRESH_INTERVAL_MS =
+	Math.max(1, Number(process.env.TOKEN_REFRESH_INTERVAL_HOURS) || 24) * 60 * 60 * 1000;
+const TOKEN_REFRESH_INITIAL_DELAY_MS = Math.max(
+	0,
+	Number(process.env.TOKEN_REFRESH_INITIAL_DELAY_MS) || 60000
+);
+// access_token 在该窗口内到期就提前刷新；闲置账号的 access_token 必然早已过期，必然命中
+const TOKEN_REFRESH_EXPIRY_WINDOW_MS = 60 * 60 * 1000;
+// 账号之间顺序刷新的间隔，避免瞬间突发请求触发上游风控
+const TOKEN_REFRESH_ACCOUNT_GAP_MS = 500;
+
 interface AppState {
 	tokenIndex: number;
 }
@@ -824,6 +843,79 @@ async function getV4AccessTokenForAccount(account: V4Account): Promise<string> {
 
 async function getV4AccessToken(): Promise<string> {
 	return getV4AccessTokenForAccount(nextV4Account());
+}
+
+let tokenAutoRefreshRunning = false;
+
+// 跑一轮：把所有 access_token 即将过期/已过期的账号顺序真实刷新一遍（含闲置账号）。
+// 刷新成功只是给闲置账号续上 refresh_token 链条；刷新失败只记录 refreshFailedAt，
+// 不删账号（是否清除由 /qr 页面的健康检查/一键清理决定），下一轮再试。
+async function refreshAccountTokensOnce(trigger: string): Promise<void> {
+	if (tokenAutoRefreshRunning) {
+		console.log(`[auto-refresh] 上一轮检查尚未结束，本轮(${trigger})跳过`);
+		return;
+	}
+	if (V4_ACCOUNTS.length === 0) return;
+
+	tokenAutoRefreshRunning = true;
+	const stats = { refreshed: 0, failed: 0, fresh: 0, skipped: 0 };
+	try {
+		console.log(`[auto-refresh] 开始${trigger}检查，共 ${V4_ACCOUNTS.length} 个账号`);
+		for (const account of [...V4_ACCOUNTS]) {
+			const now = Date.now();
+			const expiringSoon =
+				!account.accessToken ||
+				!account.accessTokenExpiresAt ||
+				account.accessTokenExpiresAt <= now + TOKEN_REFRESH_EXPIRY_WINDOW_MS;
+			if (!expiringSoon) {
+				stats.fresh++;
+				continue;
+			}
+			if (!account.refreshToken) {
+				stats.skipped++;
+				continue;
+			}
+			// 刚因刷新失败被跳过的账号本轮不再撞上游（与在线请求的跳过窗口一致）
+			if (account.refreshFailedAt && now - account.refreshFailedAt < 10 * 60 * 1000) {
+				stats.skipped++;
+				continue;
+			}
+			try {
+				await refreshAccountToken(account);
+				account.refreshFailedAt = 0;
+				saveTokensFile();
+				stats.refreshed++;
+			} catch (error: any) {
+				account.refreshFailedAt = Date.now();
+				saveTokensFile();
+				stats.failed++;
+				console.warn(
+					`[auto-refresh] 账号 ${account.id} (${account.username || ''}) 刷新失败: ${error.message}`
+				);
+			}
+			await sleep(TOKEN_REFRESH_ACCOUNT_GAP_MS);
+		}
+		console.log(
+			`[auto-refresh] ${trigger}完成: 刷新 ${stats.refreshed}，仍新鲜 ${stats.fresh}，失败 ${stats.failed}，跳过 ${stats.skipped}`
+		);
+	} finally {
+		tokenAutoRefreshRunning = false;
+	}
+}
+
+function startTokenAutoRefresh(): void {
+	if (!TOKEN_AUTO_REFRESH || API_MODE !== 'v4') return;
+	console.log(
+		`[auto-refresh] 已启用: 启动 ${TOKEN_REFRESH_INITIAL_DELAY_MS}ms 后先跑一轮，其后每 ${TOKEN_REFRESH_INTERVAL_MS / 3600000} 小时跑一轮`
+	);
+	const initial = setTimeout(() => {
+		void refreshAccountTokensOnce('启动后首次');
+	}, TOKEN_REFRESH_INITIAL_DELAY_MS);
+	initial.unref?.();
+	const timer = setInterval(() => {
+		void refreshAccountTokensOnce('定时');
+	}, TOKEN_REFRESH_INTERVAL_MS);
+	timer.unref?.();
 }
 
 // 某些错误换个账号就能成功（token 过期/被风控/无下载权限），
@@ -2160,6 +2252,8 @@ function main(): void {
 			.map((s) => s.trim())
 			.filter(Boolean);
 	}
+
+	startTokenAutoRefresh();
 
 	const server = http.createServer(handleRequest);
 	const host = process.env.HOST || '0.0.0.0';
